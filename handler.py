@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import uuid
 
+VERSION = "0.2.1"  # reported by the health action, to confirm which build a worker runs
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCENES = {
     "cube": os.path.join(HERE, "test_scene.py"),
@@ -103,7 +104,7 @@ def health() -> dict:
             return subprocess.run(command, capture_output=True, text=True, timeout=60).stdout.strip().splitlines()[0]
         except Exception as exc:  # noqa: BLE001 - health reports problems instead of failing
             return f"unavailable: {exc}"
-    return {"status": "ok", "blender": probe(["blender", "--version"]),
+    return {"status": "ok", "version": VERSION, "blender": probe(["blender", "--version"]),
             "gpu": probe(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"]),
             "s3_bucket_configured": bool(os.environ.get("S3_BUCKET")), "scenes": sorted(SCENES)}
 
@@ -123,7 +124,7 @@ def render(data: dict, upload) -> dict:
         url = upload(output, key, content_type)
     notes = [line for line in log.splitlines() if line.startswith(("shards:", "device:", "GPU:"))]
     return {"status": "success", "video_url": url, "s3_key": key, "scene": job["scene"],
-            "duration": job["frames"] / job["fps"], "transparent": transparent, "params": job["params"], "log": notes}
+            "version": VERSION, "duration": job["frames"] / job["fps"], "transparent": transparent, "params": job["params"], "log": notes}
 
 
 def s3_upload(path: str, key: str, content_type: str) -> str:
