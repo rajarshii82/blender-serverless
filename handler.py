@@ -2,6 +2,7 @@
 
 Input:
   {"action": "health"}                                   -> Blender version, GPU, S3 bucket configured; no render
+  {"action": "url", "s3_key": "blender/..."}             -> a fresh download link for an earlier render; no render
   {"action": "render", "scene": "glass_shatter",         -> renders and returns a presigned video_url
    "frames": 72, "fps": 24, "width": 1280, "height": 720,
    "params": {...scene settings...}}
@@ -13,7 +14,7 @@ import subprocess
 import tempfile
 import uuid
 
-VERSION = "0.2.1"  # reported by the health action, to confirm which build a worker runs
+VERSION = "0.2.2"  # reported by the health action, to confirm which build a worker runs
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCENES = {
     "cube": os.path.join(HERE, "test_scene.py"),
@@ -127,12 +128,43 @@ def render(data: dict, upload) -> dict:
             "version": VERSION, "duration": job["frames"] / job["fps"], "transparent": transparent, "params": job["params"], "log": notes}
 
 
-def s3_upload(path: str, key: str, content_type: str) -> str:
+def bucket_client():
+    """An S3 client in the bucket's own region. A link signed for any other region is refused by S3
+    ("the region 'us-east-2' is wrong; expecting 'us-east-1'"), even though uploads still work."""
     import boto3
-    s3 = boto3.client("s3", region_name=os.environ.get("AWS_REGION", "us-east-1"))
+    from botocore.config import Config
+    from botocore.exceptions import ClientError
     bucket = os.environ["S3_BUCKET"]
-    s3.upload_file(path, bucket, key, ExtraArgs={"ContentType": content_type})
+    region = os.environ.get("S3_BUCKET_REGION", "").strip()
+    if not region:
+        probe = boto3.client("s3", region_name=os.environ.get("AWS_REGION", "us-east-1"))
+        try:
+            headers = probe.head_bucket(Bucket=bucket)["ResponseMetadata"]["HTTPHeaders"]
+        except ClientError as exc:  # S3 names the bucket's region even when it refuses the request
+            headers = exc.response.get("ResponseMetadata", {}).get("HTTPHeaders", {})
+        region = headers.get("x-amz-bucket-region") or os.environ.get("AWS_REGION", "us-east-1")
+    config = Config(signature_version="s3v4", s3={"addressing_style": "virtual"})
+    return boto3.client("s3", region_name=region, config=config), bucket
+
+
+def presign(s3, bucket: str, key: str) -> str:
     return s3.generate_presigned_url("get_object", Params={"Bucket": bucket, "Key": key}, ExpiresIn=3600)
+
+
+def s3_upload(path: str, key: str, content_type: str) -> str:
+    s3, bucket = bucket_client()
+    s3.upload_file(path, bucket, key, ExtraArgs={"ContentType": content_type})
+    return presign(s3, bucket, key)
+
+
+def signed_url(data: dict) -> dict:
+    """A fresh download link for an earlier render (no rendering). Only keys this worker writes are allowed."""
+    key = str(data.get("s3_key") or "")
+    if not key.startswith("blender/") or ".." in key:
+        raise ValueError("s3_key must be a key returned by a render (blender/...)")
+    s3, bucket = bucket_client()
+    s3.head_object(Bucket=bucket, Key=key)
+    return {"status": "ok", "version": VERSION, "s3_key": key, "video_url": presign(s3, bucket, key)}
 
 
 def handler(job):
@@ -140,8 +172,10 @@ def handler(job):
     action = data.get("action", "render")
     if action == "health":
         return health()
+    if action == "url":
+        return signed_url(data)
     if action != "render":
-        raise ValueError(f"unknown action {action!r}; use 'health' or 'render'")
+        raise ValueError(f"unknown action {action!r}; use 'health', 'url' or 'render'")
     return render(data, s3_upload)
 
 

@@ -75,5 +75,38 @@ class RenderTest(unittest.TestCase):
         upload.assert_not_called()
 
 
+class S3RegionTest(unittest.TestCase):
+    def test_links_are_signed_in_the_buckets_own_region(self):
+        """The worker's AWS_REGION was us-east-2 while the bucket is in us-east-1: links must use us-east-1."""
+        from botocore.exceptions import ClientError
+        made = []
+
+        def fake_client(service, region_name=None, config=None):
+            client = mock.Mock()
+            client.region = region_name
+            refused = ClientError({"Error": {"Code": "301"}, "ResponseMetadata": {"HTTPHeaders": {"x-amz-bucket-region": "us-east-1"}}},
+                                  "HeadBucket")
+            client.head_bucket.side_effect = refused
+            made.append(client)
+            return client
+
+        with mock.patch.dict(os.environ, {"S3_BUCKET": "clips", "AWS_REGION": "us-east-2"}), \
+                mock.patch("boto3.client", side_effect=fake_client):
+            os.environ.pop("S3_BUCKET_REGION", None)
+            s3, bucket = handler.bucket_client()
+        self.assertEqual((s3.region, bucket), ("us-east-1", "clips"))
+
+    def test_url_action_only_signs_render_keys(self):
+        for bad in ("", "secrets/x.mp4", "blender/../x"):
+            with self.subTest(key=bad), self.assertRaises(ValueError):
+                handler.handler({"input": {"action": "url", "s3_key": bad}})
+        s3 = mock.Mock()
+        s3.generate_presigned_url.return_value = "https://signed"
+        with mock.patch.object(handler, "bucket_client", return_value=(s3, "clips")):
+            result = handler.handler({"input": {"action": "url", "s3_key": "blender/glass_shatter/a.mp4"}})
+        s3.head_object.assert_called_once_with(Bucket="clips", Key="blender/glass_shatter/a.mp4")
+        self.assertEqual(result["video_url"], "https://signed")
+
+
 if __name__ == "__main__":
     unittest.main()
