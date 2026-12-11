@@ -38,5 +38,6 @@ RUN pip3 install --no-cache-dir -r requirements.txt
 
 COPY handler.py .
 COPY test_scene.py .
+COPY scenes/ scenes/
 
 CMD ["python3", "-u", "handler.py"]
